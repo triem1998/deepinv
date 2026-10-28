@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import math
 import os
+import statistics
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -156,6 +157,8 @@ class AutoTuner:
     :param tuple[int, ...] measurement_shape: shape of the whole measurement `y`, batch included.
         Gives the shape of the other ranks' results without a probe on one GPU. Default: learned
         from that probe.
+    :param int warmup: untimed calls of each tile probe before timing.
+    :param int repeats: timed calls of each tile probe; the median is kept.
     """
 
     def __init__(
@@ -171,6 +174,8 @@ class AutoTuner:
         memory_fraction: float | None = None,
         physics_scales: bool = True,
         measurement_shape: tuple[int, ...] | None = None,
+        warmup: int = 2,
+        repeats: int = 3,
     ):
         self.model, self.make_physics, self.step = model, make_physics, step
         self.overlap, self.optimizer = overlap, optimizer
@@ -180,6 +185,7 @@ class AutoTuner:
             memory_fraction = 0.9 if "expandable_segments:True" in alloc_conf else 0.8
         self.memory_fraction = memory_fraction
         self.physics_scales = physics_scales
+        self.warmup, self.repeats = warmup, repeats
         self.train = optimizer is not None
         self.modes = ("never", "always") if self.train else ("never",)
         self.denoiser = next(
@@ -502,27 +508,35 @@ class AutoTuner:
                         for p in self.denoiser.parameters():
                             p.grad = torch.zeros_like(p) if p.requires_grad else None
                     base = torch.cuda.memory_allocated(self.device)
+                    # warm-ups: kernels are chosen on the first calls, then the median of the timed calls
                     with torch.no_grad():
-                        self.denoiser(x, *args, **kwargs)  # warm-up
+                        for _ in range(self.warmup):
+                            self.denoiser(x, *args, **kwargs)
                         torch.cuda.reset_peak_memory_stats(self.device)
-                        t0 = _now()
-                        self.denoiser(x, *args, **kwargs)
-                        t_fwd = _now() - t0
+                        times = []
+                        for _ in range(self.repeats):
+                            t0 = _now()
+                            self.denoiser(x, *args, **kwargs)
+                            times.append(_now() - t0)
+                        t_fwd = statistics.median(times)
                     peak_inf = torch.cuda.max_memory_allocated(self.device) - base
                     held = peak_train = t_bwd = 0
                     if self.train:
-                        # warm-up: the backward kernels are chosen on the first call
-                        y = self.denoiser(x, *args, **kwargs)
-                        (y**2).mean().backward()
-                        del y
+                        for _ in range(self.warmup):
+                            y = self.denoiser(x, *args, **kwargs)
+                            (y**2).mean().backward()
+                            del y
                         torch.cuda.reset_peak_memory_stats(self.device)
-                        y = self.denoiser(x, *args, **kwargs)
-                        held = torch.cuda.memory_allocated(self.device) - base
-                        t0 = _now()
-                        (y**2).mean().backward()
-                        t_bwd = _now() - t0
+                        times = []
+                        for _ in range(self.repeats):
+                            y = self.denoiser(x, *args, **kwargs)
+                            held = torch.cuda.memory_allocated(self.device) - base
+                            t0 = _now()
+                            (y**2).mean().backward()
+                            times.append(_now() - t0)
+                            del y
+                        t_bwd = statistics.median(times)
                         peak_train = torch.cuda.max_memory_allocated(self.device) - base
-                        del y
                 tiles.append(
                     _Tile(
                         patch,
