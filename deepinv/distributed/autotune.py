@@ -6,6 +6,7 @@ import gc
 import math
 import os
 import statistics
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -35,8 +36,8 @@ class TilingConfig:
     :param int max_batch_size: maximum number of patches to process in a single batch.
     :param str checkpoint_batches: `"never"` or `"always"`.
     :param tuple[int, ...] tiling_dims: cut axes; the other spatial axes are kept whole.
-    :param float peak_mb: predicted peak of torch allocated memory per GPU, in MiB. The real usage is
-        higher by the allocator waste and memory outside torch, both covered by `memory_fraction`.
+    :param float peak_mb: predicted peak per GPU in MiB, memory allocated outside torch included.
+        Allocator waste, context and NCCL buffers are left to `memory_fraction`.
     :param float step_s: predicted time of one step in seconds, without communication between GPUs.
     :param list[TilingConfig] alternatives: other candidates, fastest first.
     """
@@ -85,6 +86,7 @@ class _Run:
     at_call: int  # memory alive while the denoiser runs, max over calls
     n_calls: int  # denoiser calls per step
     t_phys: float  # step time with an identity denoiser
+    outside: int = 0  # peak allocated outside torch in the physics (cuFINUFFT, ...)
 
 
 @dataclass
@@ -150,7 +152,7 @@ class AutoTuner:
     :param torch.optim.Optimizer optimizer: training optimizer, to count its state. `None` for inference.
     :param float gpu_memory_gb: target GPU memory. Default: the probe GPU.
     :param list[int] patch_sizes: candidate patch sizes, the same on each cut axis. Default: from the image size.
-    :param float memory_fraction: usable part of the memory; the rest covers allocator waste.
+    :param float memory_fraction: usable part of the memory; the rest covers allocator waste, context and NCCL.
         Default: 0.9 with `expandable_segments`, else 0.8.
     :param bool physics_scales: whether the physics is split over the GPUs of a group, so that its
         memory and time depend on the group size. `False` probes it once and reuses that run.
@@ -316,7 +318,7 @@ class AutoTuner:
 
         Peak of torch allocated memory, with `b` = `max_batch_size` and the tile memory `m0 + b * per_tile`::
 
-            peak = extra + comm + max(m_phys, at_call + m0 + b * per_tile)
+            peak = extra + comm + outside + max(m_phys, at_call + m0 + b * per_tile)
             inference:   m0 = vpad + v + 2 k win                               per_tile = peak_inf - win
             "always":    m0 = vpad + 2 v + 2 n k win + g                       per_tile = peak_train
             "never":     m0 = vpad + 2 v + 2 n k win + g + n k (held - win)    per_tile = peak_train - held
@@ -328,6 +330,7 @@ class AutoTuner:
           `g` with DDP (second copy of the gradients).
         - `m_phys` peaks inside the physics; `at_call` is what is alive while the denoiser runs. They
           never peak together, hence the max.
+        - `outside` adds to both: torch's cache still holds the denoiser's blocks when the physics allocates it.
         - `k` tiles on the busiest rank, `n` denoiser calls. Terms of `m0`: padded image, output image
           (and its gradient in training), tile inputs and outputs (of every call in training, kept for
           backward), second copy of the gradients while they accumulate, activations of every tile.
@@ -354,7 +357,7 @@ class AutoTuner:
         run = self._runs[size] if exact else self._runs[max(tested)]
         if run is None:
             return []
-        fixed = self.extra
+        fixed = self.extra + run.outside
         # the functional all_reduce clones its input
         fixed += self.v if inner > 1 else 0
         # DDP keeps a second copy of the gradients
@@ -463,7 +466,8 @@ class AutoTuner:
             try:
                 physics = self.make_physics(ctx)
                 t0 = _now()
-                self.step(self.model, physics)
+                with _outside_torch(self.device) as outside:
+                    self.step(self.model, physics)
                 t_phys = _now() - t0
                 del physics
             except torch.OutOfMemoryError:
@@ -474,7 +478,7 @@ class AutoTuner:
             peak = torch.cuda.max_memory_allocated(self.device)
         if not calls:
             raise RuntimeError("step did not call the denoiser")
-        return _Run(peak, max(calls), len(calls), t_phys)
+        return _Run(peak, max(calls), len(calls), t_phys, outside.peak)
 
     def _probe_tiles(self) -> list[_Tile]:
         """
@@ -602,6 +606,43 @@ def _patch_candidates(
         # 2, 3, 4, 6, 8, 12, ...: two tile counts per doubling
         n_tiles, n_next = n_next, 2 * n_tiles
     return out
+
+
+class _outside_torch:
+    """
+    Peak memory allocated outside torch (e.g. cuFINUFFT's own `cudaMalloc`), above the level at entry.
+
+    A thread samples every 1 ms. A level counts only if two consecutive samples see it: a sample
+    taken while torch maps or frees a block is off by that block.
+
+    :param torch.device device: the probed GPU.
+    """
+
+    def __init__(self, device: torch.device):
+        self.device, self.peak = device, 0
+        self._stop = threading.Event()
+
+    def _level(self) -> int:
+        free, total = torch.cuda.mem_get_info(self.device)
+        return total - free - torch.cuda.memory_reserved(self.device)
+
+    def _sample(self) -> None:
+        last = self._base
+        while not self._stop.wait(0.001):
+            now = self._level()
+            self.peak = max(self.peak, min(now, last) - self._base)
+            last = now
+
+    def __enter__(self) -> "_outside_torch":
+        torch.cuda.synchronize(self.device)
+        self._base = self._level()
+        self._thread = threading.Thread(target=self._sample, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        self._thread.join()
 
 
 def _now() -> float:

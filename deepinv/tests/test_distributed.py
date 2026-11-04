@@ -3466,6 +3466,14 @@ def test_autotune_best_single():
     )
 
 
+def test_autotune_adds_outside_memory_to_every_peak():
+    # as test_autotune_best_single with 20 outside torch: room for 2 big tiles instead of 4
+    tuner = fake_autotuner(budget=40, tiles=[BIG_TILE], m_phys=0.0)
+    tuner._probe_phys = lambda P: _Run(0.0, 0, 1, 0.0, outside=20)
+    cfg = tuner.best_single(2)
+    assert cfg.max_batch_size == 2 and cfg.peak_mb == 40 / 2**20
+
+
 def test_autotune_inference():
     # no optimizer: no checkpointing, m0 = 2 k win = 8 and per_tile = peak_inf - win = 3
     # patch, dims, tiles, vpad, win, peak_inf, then zeros: no backward is measured
@@ -3500,3 +3508,42 @@ def test_autotune_probes_gpu():
     assert 0 < cfg.peak_mb < tuner.budget / 2**20
     assert cfg.max_batch_size >= 1 and cfg.step_s > 0
     assert tuner.tiles and all(t.peak_inf > t.win for t in tuner.tiles)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="autotuner probes need a GPU")
+def test_autotune_counts_memory_outside_torch():
+    """Memory allocated outside torch in the physics is measured apart from torch's peaks."""
+    import ctypes
+
+    device = "cuda"
+    torch.zeros(1, device=device)  # load the CUDA runtime
+    cudart = next(
+        ctypes.CDLL(line.split()[-1])
+        for line in open("/proc/self/maps")
+        if "libcudart.so" in line
+    )
+    size = 512 * 2**20
+    model = DRUNet(pretrained=None, device=device)
+    y = torch.randn(1, 3, 64, 64, device=device)
+    physics = Denoising(GaussianNoise(0.05))
+
+    def step(model, physics, outside=False):
+        x = physics.A_adjoint(y)
+        if outside:  # like cuFINUFFT's plans
+            ptr = ctypes.c_void_p()
+            assert cudart.cudaMalloc(ctypes.byref(ptr), ctypes.c_size_t(size)) == 0
+            time.sleep(0.1)
+            cudart.cudaFree(ptr)
+        model(x, 0.05)
+
+    runs = []
+    for outside in (False, True):
+        tuner = AutoTuner(
+            model, lambda ctx: physics, lambda m, p: step(m, p, outside), overlap=16
+        )
+        tuner._setup()
+        runs.append(tuner._probe_phys(1))
+    plain, with_outside = runs
+    assert plain.outside < 0.1 * size
+    assert abs(with_outside.outside - size) < 0.1 * size
+    assert (with_outside.m_phys, with_outside.at_call) == (plain.m_phys, plain.at_call)
