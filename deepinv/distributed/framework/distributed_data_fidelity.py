@@ -139,12 +139,14 @@ class DistributedDataFidelity(torch.nn.Module):
             **kwargs,
         )
 
-        if len(y) != physics.num_operators:
+        # Only pre-sharded physics accepts local measurements
+        if not physics.from_shard and (y is None or len(y) != physics.num_operators):
+            received = "None" if y is None else len(y)
             raise ValueError(
-                f"Input y has length {len(y)}, expected {physics.num_operators} "
+                f"Input y has length {received}, expected {physics.num_operators} "
                 "(global measurements)."
             )
-        y_local = [y[i] for i in physics.local_indexes]
+        y_local = physics._select_local_operator_inputs(y, "y")
 
         # Zip Ax and y for mapping
         if len(Ax_local) != len(y_local):
@@ -287,6 +289,11 @@ class DistributedDataFidelity(torch.nn.Module):
         to the wrapped DataFidelity with the distributed physics object.
         """
         self._check_is_distributed_physics(physics)
+        if physics.from_shard:
+            raise NotImplementedError(
+                "DistributedDataFidelity.prox is not supported with "
+                "from_shard=True; use fn() or grad() with local measurements."
+            )
         if self.single_fidelity is None:
             raise NotImplementedError(
                 "prox is only supported when DistributedDataFidelity wraps a single shared DataFidelity instance."
